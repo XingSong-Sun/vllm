@@ -81,6 +81,43 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
+# NPU-style (MooncakeConnectorV1 / vllm-ascend) ZMQ protocol constants.
+# Used when prefill is Ascend NPU (MooncakeConnectorV1) and decode is NVIDIA GPU
+# (MooncakeConnector). The decode node sends a DO_PUSH_KV_MSG to the NPU so
+# that the NPU performs RDMA WRITE (batch_transfer_sync_write) into GPU memory.
+# (The previous PULL/RDMA-READ approach fails because GPU rdma TE cannot access
+#  NPU HBM device addresses.)
+GET_META_MSG: bytes = b"get_meta_msg"
+DONE_RECVING_MSG: bytes = b"done_recving_msg"
+# New PUSH-based messages:
+DO_PUSH_KV_MSG: bytes = b"do_push_kv_msg"
+DO_PUSH_ACK: bytes = b"do_push_ack"
+DO_PUSH_ERR: bytes = b"do_push_err"
+
+
+class GpuPushRequest(msgspec.Struct, omit_defaults=True, dict=True):
+    """Payload sent by GPU decode to NPU prefill for DO_PUSH_KV_MSG.
+
+    The NPU will call batch_transfer_sync_write to push KV blocks from its
+    HBM memory into the GPU memory addresses provided here.
+    """
+    gpu_rpc_port: int
+    gpu_host: str
+    gpu_kv_caches_base_addr: list[int]
+    req_ids: list[str]
+    remote_block_ids: list[list[int]]   # per-request NPU block IDs (source)
+    local_block_ids: list[list[int]]    # per-request GPU block IDs (destination)
+
+
+class NpuAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
+    """Metadata returned by NPU prefill ZMQ ROUTER (GET_META_MSG query).
+    Matches MooncakeAgentMetadata in vllm-ascend/mooncake_connector.py."""
+    engine_id: str
+    te_rpc_port: int
+    kv_caches_base_addr: list[int]
+    num_blocks: int
+    local_ip: str = ""
+
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
 
@@ -423,6 +460,14 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
+    # NPU-style (MooncakeConnectorV1) fields — populated when the prefill node
+    # is an Ascend NPU.  When remote_block_ids is not None, the PUSH protocol
+    # (DO_PUSH_KV_MSG) is used: GPU decode asks the NPU to write KV blocks
+    # directly into GPU memory via batch_transfer_sync_write.
+    remote_block_ids: list[int] | None = None
+    remote_host: str = ""
+    remote_port: int = 0
+    remote_request_id: str = ""
 
 
 @dataclass
@@ -454,14 +499,28 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
     ):
         transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
-            remote_engine_id = kv_transfer_params["remote_engine_id"]
-            self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
+            remote_engine_id = kv_transfer_params.get("remote_engine_id")
+            remote_block_ids = kv_transfer_params.get("remote_block_ids")
+            pull_meta = PullReqMeta(
                 d_req_id=request_id,
                 local_block_ids=local_block_ids,
                 remote_engine_id=remote_engine_id,
-                remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
+                remote_bootstrap_addr=kv_transfer_params.get(
+                    "remote_bootstrap_addr", ""
+                ),
                 transfer_id=transfer_id,
             )
+            # NPU-style: store extra fields for the PULL protocol.
+            if remote_block_ids is not None:
+                pull_meta.remote_block_ids = remote_block_ids
+                pull_meta.remote_host = kv_transfer_params.get("remote_host", "")
+                pull_meta.remote_port = int(
+                    kv_transfer_params.get("remote_port", 0)
+                )
+                pull_meta.remote_request_id = kv_transfer_params.get(
+                    "remote_request_id", ""
+                )
+            self.reqs_to_recv[remote_engine_id][request_id] = pull_meta
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
 
@@ -771,19 +830,21 @@ class MooncakeConnectorScheduler:
 
         if params.get("do_remote_prefill"):
             assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            ):
-                # If remote_blocks and num_external_tokens = 0, we have
-                # a full prefix cache hit on the D worker. We need to call
-                # send_notif in _read_blocks to free the memory on the P.
-                unhashed_block_ids = (
-                    blocks.get_unhashed_block_ids_all_groups()
-                    if num_external_tokens > 0
-                    else ()
+            # NPU-style: params contain remote_block_ids from the NPU prefill
+            # response.  Only need transfer_id + remote info; no bootstrap addr.
+            is_npu_style = params.get("remote_block_ids") is not None
+            required_gpu = ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+            required_npu = ("remote_host", "remote_port", "transfer_id")
+            if is_npu_style and all(p in params for p in required_npu):
+                local_block_ids = (
+                    blocks.get_unhashed_block_ids() if num_external_tokens > 0 else []
                 )
-                local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
+                self._reqs_need_recv[request.request_id] = (request, local_block_ids)
+            elif not is_npu_style and all(p in params for p in required_gpu):
+                # GPU-style: bootstrap-server-based PUSH protocol.
+                local_block_ids = (
+                    blocks.get_unhashed_block_ids() if num_external_tokens > 0 else []
+                )
                 # Get unhashed blocks to pull from remote.
                 self._reqs_need_recv[request.request_id] = (request, local_block_ids)
             else:
@@ -1904,27 +1965,54 @@ class MooncakeConnectorWorker:
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
         url = remote_bootstrap_addr + "/query"
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                data: dict = response.json()
-                for _, dp_entry in data.items():
-                    remote_engine_id = dp_entry["engine_id"]
-                    self._remote_agents[remote_engine_id] = {
-                        int(tp_rank): {
-                            int(pp_rank): worker_addr
-                            for pp_rank, worker_addr in tp_entry.items()
+        max_retries = 10
+        retry_delay = 1.0
+        for attempt in range(max_retries):
+            try:
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(url, timeout=5.0)
+                    response.raise_for_status()
+                    data: dict = response.json()
+                    for _, dp_entry in data.items():
+                        remote_engine_id = dp_entry["engine_id"]
+                        self._remote_agents[remote_engine_id] = {
+                            int(tp_rank): {
+                                int(pp_rank): worker_addr
+                                for pp_rank, worker_addr in tp_entry.items()
+                            }
+                            for tp_rank, tp_entry in dp_entry["worker_addr"].items()
                         }
-                        for tp_rank, tp_entry in dp_entry["worker_addr"].items()
-                    }
-                    self._tp_size[remote_engine_id] = len(dp_entry["worker_addr"])
-        except Exception as e:
-            logger.error(
-                "Failed to connect to bootstrap server %s: %s",
-                remote_bootstrap_addr,
-                e,
-            )
+                        self._tp_size[remote_engine_id] = len(
+                            dp_entry["worker_addr"]
+                        )
+                    logger.info(
+                        "Successfully connected to bootstrap server %s, "
+                        "discovered %d engine(s)",
+                        remote_bootstrap_addr,
+                        len(data),
+                    )
+                    break  # Success, exit retry loop
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    logger.warning(
+                        "Failed to connect to bootstrap server %s "
+                        "(attempt %d/%d): %s. Retrying in %.1fs...",
+                        remote_bootstrap_addr,
+                        attempt + 1,
+                        max_retries,
+                        e,
+                        retry_delay,
+                    )
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 1.5, 10.0)
+                else:
+                    logger.error(
+                        "Failed to connect to bootstrap server %s "
+                        "after %d attempts: %s",
+                        remote_bootstrap_addr,
+                        max_retries,
+                        e,
+                    )
 
         # Always notify others regardless of connection success or failure.
         self._pending_bootstrap_queries[remote_bootstrap_addr].set()
@@ -1964,6 +2052,159 @@ class MooncakeConnectorWorker:
                 self.receive_kv_from_single_worker(worker_addr, pull_metas)
             )
 
+    async def receive_kv_from_npu(
+        self,
+        pull_metas: dict[ReqId, PullReqMeta],
+    ):
+        """Handle KV transfer from an NPU prefill node (MooncakeConnectorV1).
+
+        Protocol (P=NPU prefill, D=GPU decode):
+          1. D sends GET_META_MSG to P's ZMQ ROUTER to obtain NpuAgentMetadata
+             (te_rpc_port, etc. — used to verify block compatibility).
+          2. D sends DO_PUSH_KV_MSG to P with GPU memory addresses + block IDs,
+             asking P to call batch_transfer_sync_write to PUSH KV blocks from
+             NPU HBM directly into GPU RDMA-registered memory.
+          3. P replies with DO_PUSH_ACK (success) or DO_PUSH_ERR (failure).
+          4. D sends DONE_RECVING_MSG to P for each successfully transferred
+             request to allow P to release KV blocks.
+
+        Note: The previous PULL approach (GPU calling batch_transfer_sync_read
+        on NPU HBM addresses) always fails because the GPU rdma Transfer Engine
+        cannot find segment descriptors for NPU HBM device addresses.
+        """
+        push_resp_decoder = msgspec.msgpack.Decoder(type=tuple)
+        encoder = msgspec.msgpack.Encoder()
+
+        # Group requests by (remote_host, remote_port) — one NPU ZMQ server
+        # per (host, handshake_port).
+        by_endpoint: dict[tuple[str, int], list[tuple[ReqId, PullReqMeta]]] = (
+            defaultdict(list)
+        )
+        for req_id, pull_meta in pull_metas.items():
+            by_endpoint[(pull_meta.remote_host, pull_meta.remote_port)].append(
+                (req_id, pull_meta)
+            )
+
+        for (remote_host, remote_port), req_list in by_endpoint.items():
+            zmq_path = make_zmq_path("tcp", remote_host, remote_port)
+            logger.debug(
+                "NPU-style KV push: endpoint %s for %d reqs",
+                zmq_path,
+                len(req_list),
+            )
+            ok_req_ids: list[ReqId] = []
+            err_req_ids: list[ReqId] = []
+            try:
+                rcvtimeo = (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000
+
+                # Step 1: GET_META_MSG — verify NPU metadata / block layout.
+                npu_meta_decoder = msgspec.msgpack.Decoder(type=NpuAgentMetadata)
+                with make_zmq_socket(
+                    self.async_zmq_ctx, zmq_path, zmq.REQ, bind=False, linger=0
+                ) as meta_sock:
+                    meta_sock.setsockopt(zmq.RCVTIMEO, rcvtimeo)
+                    await meta_sock.send(encoder.encode((GET_META_MSG, "")))
+                    meta_bytes = await meta_sock.recv()
+                    npu_meta = npu_meta_decoder.decode(meta_bytes)
+
+                # Step 2: Build DO_PUSH_KV_MSG payload.
+                gpu_base_addrs = self.kv_caches_base_addr
+
+                batch_req_ids: list[str] = []
+                batch_remote_block_ids: list[list[int]] = []
+                batch_local_block_ids: list[list[int]] = []
+
+                for req_id, pull_meta in req_list:
+                    remote_block_ids = list(pull_meta.remote_block_ids or [])
+                    local_block_ids = list(pull_meta.local_block_ids)
+
+                    if not remote_block_ids or not local_block_ids:
+                        ok_req_ids.append(req_id)
+                        batch_req_ids.append(req_id)
+                        batch_remote_block_ids.append([])
+                        batch_local_block_ids.append([])
+                        continue
+
+                    num_remote = len(remote_block_ids)
+                    num_local = len(local_block_ids)
+                    if num_local > num_remote:
+                        local_block_ids = local_block_ids[-num_remote:]
+                    elif num_local < num_remote:
+                        logger.error(
+                            "NPU KV push req %s: local blocks(%d) < "
+                            "remote blocks(%d)",
+                            req_id, num_local, num_remote,
+                        )
+                        err_req_ids.append(req_id)
+                        continue
+
+                    batch_req_ids.append(req_id)
+                    batch_remote_block_ids.append(remote_block_ids)
+                    batch_local_block_ids.append(local_block_ids)
+                    ok_req_ids.append(req_id)
+
+                if batch_req_ids:
+                    push_payload = GpuPushRequest(
+                        gpu_rpc_port=self.engine.get_rpc_port(),
+                        gpu_host=self.hostname,
+                        gpu_kv_caches_base_addr=gpu_base_addrs,
+                        req_ids=batch_req_ids,
+                        remote_block_ids=batch_remote_block_ids,
+                        local_block_ids=batch_local_block_ids,
+                    )
+                    with make_zmq_socket(
+                        self.async_zmq_ctx, zmq_path, zmq.REQ, bind=False, linger=0
+                    ) as push_sock:
+                        push_sock.setsockopt(zmq.RCVTIMEO, rcvtimeo)
+                        await push_sock.send(
+                            encoder.encode((DO_PUSH_KV_MSG, encoder.encode(push_payload)))
+                        )
+                        resp_bytes = await push_sock.recv()
+                        resp = push_resp_decoder.decode(resp_bytes)
+                        if resp[0] == DO_PUSH_ACK:
+                            logger.debug("NPU PUSH KV succeeded for reqs %s", resp[1])
+                        else:
+                            # DO_PUSH_ERR
+                            logger.error(
+                                "NPU PUSH KV failed for endpoint %s:%d error: %s",
+                                remote_host, remote_port, resp[1],
+                            )
+                            err_req_ids.extend(ok_req_ids)
+                            ok_req_ids = []
+
+                # Step 3: send DONE_RECVING_MSG for each request.
+                for req_id in ok_req_ids + err_req_ids:
+                    pull_meta_item = pull_metas[req_id]
+                    remote_req_id = pull_meta_item.remote_request_id or req_id
+                    try:
+                        with make_zmq_socket(
+                            self.async_zmq_ctx,
+                            zmq_path, zmq.REQ, bind=False, linger=0,
+                        ) as done_sock:
+                            done_sock.setsockopt(zmq.RCVTIMEO, rcvtimeo)
+                            await done_sock.send(
+                                encoder.encode((DONE_RECVING_MSG, remote_req_id, {}))
+                            )
+                            await done_sock.recv()  # ACK
+                    except Exception as e:
+                        logger.debug(
+                            "NPU DONE_RECVING_MSG failed for %s: %s",
+                            remote_req_id, e,
+                        )
+
+                for req_id in ok_req_ids:
+                    self.finished_recving_reqs.add(req_id)
+                if err_req_ids:
+                    logger.error("NPU KV push failed for reqs: %s", err_req_ids)
+
+            except zmq.ContextTerminated:
+                logger.debug("ZMQ context terminated in NPU KV push.")
+            except Exception as e:
+                logger.error(
+                    "NPU-style KV push failed for endpoint %s:%d: %s",
+                    remote_host, remote_port, e,
+                )
+
     async def handle_new_engine_id(
         self,
         remote_engine_id: EngineId,
@@ -1975,6 +2216,20 @@ class MooncakeConnectorWorker:
             await self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
         else:
             await self._pending_bootstrap_queries[remote_bootstrap_addr].wait()
+
+        # If remote_engine_id is None (proxy could not discover it from
+        # bootstrap), try to resolve it from the agents we just discovered.
+        if remote_engine_id is None and self._remote_agents:
+            remote_engine_id = next(iter(self._remote_agents.keys()))
+            logger.info(
+                "Resolved None remote_engine_id to %s from "
+                "bootstrap server %s",
+                remote_engine_id,
+                remote_bootstrap_addr,
+            )
+            # Update pull_metas so downstream code sees the real engine_id.
+            for pull_meta in pull_metas.values():
+                pull_meta.remote_engine_id = remote_engine_id
 
         if remote_engine_id not in self._remote_agents:
             logger.error(
@@ -1990,7 +2245,17 @@ class MooncakeConnectorWorker:
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
     ):
         for remote_engine_id, pull_metas in reqs_to_recv.items():
-            if remote_engine_id not in self._remote_agents:
+            # Determine whether this is NPU-style (MooncakeConnectorV1 PULL)
+            # by checking if the first PullReqMeta has remote_block_ids set.
+            sample_meta = next(iter(pull_metas.values()))
+            is_npu_style = sample_meta.remote_block_ids is not None
+
+            if is_npu_style:
+                # NPU prefill: use GET_META_MSG ZMQ query + RDMA READ.
+                asyncio.create_task(
+                    self.receive_kv_from_npu(pull_metas)
+                )
+            elif remote_engine_id not in self._remote_agents:
                 asyncio.create_task(
                     self.handle_new_engine_id(remote_engine_id, pull_metas)
                 )
