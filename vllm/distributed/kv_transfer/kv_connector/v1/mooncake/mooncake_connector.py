@@ -107,6 +107,7 @@ class GpuPushRequest(msgspec.Struct, omit_defaults=True, dict=True):
     req_ids: list[str]
     remote_block_ids: list[list[int]]   # per-request NPU block IDs (source)
     local_block_ids: list[list[int]]    # per-request GPU block IDs (destination)
+    gpu_block_len: int = 0  # GPU-side block size in bytes (for heterogeneous block sizes)
 
 
 class NpuAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
@@ -2151,6 +2152,7 @@ class MooncakeConnectorWorker:
                         req_ids=batch_req_ids,
                         remote_block_ids=batch_remote_block_ids,
                         local_block_ids=batch_local_block_ids,
+                        gpu_block_len=self.block_len,
                     )
                     with make_zmq_socket(
                         self.async_zmq_ctx, zmq_path, zmq.REQ, bind=False, linger=0
