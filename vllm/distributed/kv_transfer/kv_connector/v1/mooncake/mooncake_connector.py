@@ -115,7 +115,8 @@ class NpuAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     Matches MooncakeAgentMetadata in vllm-ascend/mooncake_connector.py."""
     engine_id: str
     te_rpc_port: int
-    kv_caches_base_addr: list[int]
+    # The Ascend prefill sends one base-address list per KV cache layer.
+    kv_caches_base_addr: list[list[int]]
     num_blocks: int
     local_ip: str = ""
 
@@ -2116,8 +2117,25 @@ class MooncakeConnectorWorker:
                 batch_local_block_ids: list[list[int]] = []
 
                 for req_id, pull_meta in req_list:
-                    remote_block_ids = list(pull_meta.remote_block_ids or [])
-                    local_block_ids = list(pull_meta.local_block_ids)
+                    # Block ids arrive either flat ([1, 2, 3]) or grouped per
+                    # KV cache group ([[1, 2, 3]]). The NPU DO_PUSH_KV_MSG
+                    # payload expects one flat per-request list, so normalize
+                    # both shapes (grouped -> use group 0, the attention group
+                    # for standard single-group models).
+                    raw_remote_ids = pull_meta.remote_block_ids or []
+                    remote_block_ids = (
+                        list(raw_remote_ids[0])
+                        if raw_remote_ids
+                        and isinstance(raw_remote_ids[0], (list, tuple))
+                        else list(raw_remote_ids)
+                    )
+                    raw_local_ids = pull_meta.local_block_ids or []
+                    local_block_ids = (
+                        list(raw_local_ids[0])
+                        if raw_local_ids
+                        and isinstance(raw_local_ids[0], (list, tuple))
+                        else list(raw_local_ids)
+                    )
 
                     if not remote_block_ids or not local_block_ids:
                         ok_req_ids.append(req_id)
@@ -2152,7 +2170,11 @@ class MooncakeConnectorWorker:
                         req_ids=batch_req_ids,
                         remote_block_ids=batch_remote_block_ids,
                         local_block_ids=batch_local_block_ids,
-                        gpu_block_len=self.block_len,
+                        gpu_block_len=(
+                            self.block_len_per_layer[0]
+                            if self.block_len_per_layer
+                            else 0
+                        ),
                     )
                     with make_zmq_socket(
                         self.async_zmq_ctx, zmq_path, zmq.REQ, bind=False, linger=0
