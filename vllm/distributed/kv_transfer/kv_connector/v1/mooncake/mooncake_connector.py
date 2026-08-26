@@ -110,16 +110,6 @@ class GpuPushRequest(msgspec.Struct, omit_defaults=True, dict=True):
     gpu_block_len: int = 0  # GPU-side block size in bytes (for heterogeneous block sizes)
 
 
-class NpuAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
-    """Metadata returned by NPU prefill ZMQ ROUTER (GET_META_MSG query).
-    Matches MooncakeAgentMetadata in vllm-ascend/mooncake_connector.py."""
-    engine_id: str
-    te_rpc_port: int
-    # The Ascend prefill sends one base-address list per KV cache layer.
-    kv_caches_base_addr: list[list[int]]
-    num_blocks: int
-    local_ip: str = ""
-
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
 
@@ -2061,14 +2051,16 @@ class MooncakeConnectorWorker:
         """Handle KV transfer from an NPU prefill node (MooncakeConnectorV1).
 
         Protocol (P=NPU prefill, D=GPU decode):
-          1. D sends GET_META_MSG to P's ZMQ ROUTER to obtain NpuAgentMetadata
-             (te_rpc_port, etc. — used to verify block compatibility).
+          1. D sends GET_META_MSG to P's ZMQ ROUTER as a side-channel
+             handshake (only when there is KV to push; the reply payload is
+             not consumed by this path).
           2. D sends DO_PUSH_KV_MSG to P with GPU memory addresses + block IDs,
              asking P to call batch_transfer_sync_write to PUSH KV blocks from
              NPU HBM directly into GPU RDMA-registered memory.
           3. P replies with DO_PUSH_ACK (success) or DO_PUSH_ERR (failure).
-          4. D sends DONE_RECVING_MSG to P for each successfully transferred
-             request to allow P to release KV blocks.
+          4. D sends DONE_RECVING_MSG to P for each request (including
+             requests that skipped the push because nothing needed to be
+             transferred) so P releases its KV blocks.
 
         Note: The previous PULL approach (GPU calling batch_transfer_sync_read
         on NPU HBM addresses) always fails because the GPU rdma Transfer Engine
@@ -2099,22 +2091,17 @@ class MooncakeConnectorWorker:
             try:
                 rcvtimeo = (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000
 
-                # Step 1: GET_META_MSG — verify NPU metadata / block layout.
-                npu_meta_decoder = msgspec.msgpack.Decoder(type=NpuAgentMetadata)
-                with make_zmq_socket(
-                    self.async_zmq_ctx, zmq_path, zmq.REQ, bind=False, linger=0
-                ) as meta_sock:
-                    meta_sock.setsockopt(zmq.RCVTIMEO, rcvtimeo)
-                    await meta_sock.send(encoder.encode((GET_META_MSG, "")))
-                    meta_bytes = await meta_sock.recv()
-                    npu_meta = npu_meta_decoder.decode(meta_bytes)
-
-                # Step 2: Build DO_PUSH_KV_MSG payload.
+                # Partition requests: ones that need a KV transfer go into one
+                # DO_PUSH batch; ones that have nothing to transfer (e.g. the
+                # whole prompt hit the local prefix cache, or the prefill
+                # returned no blocks) skip GET_META/DO_PUSH entirely and only
+                # release the remote blocks via DONE_RECVING_MSG below.
                 gpu_base_addrs = self.kv_caches_base_addr
 
-                batch_req_ids: list[str] = []
-                batch_remote_block_ids: list[list[int]] = []
-                batch_local_block_ids: list[list[int]] = []
+                push_req_ids: list[str] = []
+                push_remote_block_ids: list[list[int]] = []
+                push_local_block_ids: list[list[int]] = []
+                done_only_req_ids: list[ReqId] = []
 
                 for req_id, pull_meta in req_list:
                     # Block ids arrive either flat ([1, 2, 3]) or grouped per
@@ -2138,38 +2125,69 @@ class MooncakeConnectorWorker:
                     )
 
                     if not remote_block_ids or not local_block_ids:
-                        ok_req_ids.append(req_id)
-                        batch_req_ids.append(req_id)
-                        batch_remote_block_ids.append([])
-                        batch_local_block_ids.append([])
+                        done_only_req_ids.append(req_id)
                         continue
 
                     num_remote = len(remote_block_ids)
                     num_local = len(local_block_ids)
                     if num_local > num_remote:
+                        logger.warning(
+                            "NPU KV push req %s: local blocks(%d) > "
+                            "remote blocks(%d), trimming local to the "
+                            "trailing %d block(s). Dropped local blocks "
+                            "will NOT receive KV and decode has no "
+                            "local-compute fallback. Possible causes: "
+                            "prefill-side sliding-window (SWA) clipping, "
+                            "mamba-style prompt truncation, heterogeneous "
+                            "block sizes, or a block-list/num_prompt_blocks "
+                            "mismatch (unexpected for Qwen3-8B).",
+                            req_id, num_local, num_remote, num_remote,
+                        )
                         local_block_ids = local_block_ids[-num_remote:]
                     elif num_local < num_remote:
-                        logger.error(
+                        # The decode side may have a prefix-cache hit for the
+                        # leading prompt blocks. In that case only the
+                        # trailing unhashed blocks need to be pulled, so pair
+                        # them with the trailing remote blocks.
+                        remote_block_ids = remote_block_ids[-num_local:]
+                        logger.info(
                             "NPU KV push req %s: local blocks(%d) < "
-                            "remote blocks(%d)",
-                            req_id, num_local, num_remote,
+                            "remote blocks(%d), trimming remote to the "
+                            "trailing %d block(s). Typical cause: "
+                            "decode-side prefix-cache hit on the leading "
+                            "full prompt blocks (expected for repeated/"
+                            "identical prefixes). If no local cache hit "
+                            "was expected, check decode-side "
+                            "--enable-prefix-caching and block hashing.",
+                            req_id, num_local, num_remote, num_local,
                         )
-                        err_req_ids.append(req_id)
-                        continue
 
-                    batch_req_ids.append(req_id)
-                    batch_remote_block_ids.append(remote_block_ids)
-                    batch_local_block_ids.append(local_block_ids)
-                    ok_req_ids.append(req_id)
+                    push_req_ids.append(req_id)
+                    push_remote_block_ids.append(remote_block_ids)
+                    push_local_block_ids.append(local_block_ids)
 
-                if batch_req_ids:
+                ok_req_ids.extend(done_only_req_ids)
+
+                if push_req_ids:
+                    # Step 1: GET_META_MSG handshake with the NPU side-channel.
+                    with make_zmq_socket(
+                        self.async_zmq_ctx, zmq_path, zmq.REQ, bind=False, linger=0
+                    ) as meta_sock:
+                        meta_sock.setsockopt(zmq.RCVTIMEO, rcvtimeo)
+                        await meta_sock.send(encoder.encode((GET_META_MSG, "")))
+                        # Metadata reply payload is not consumed by this path;
+                        # receiving it confirms the endpoint speaks the
+                        # expected protocol before the push.
+                        await meta_sock.recv()
+
+                    # Step 2: DO_PUSH_KV_MSG for the requests that need data.
                     push_payload = GpuPushRequest(
                         gpu_rpc_port=self.engine.get_rpc_port(),
                         gpu_host=self.hostname,
                         gpu_kv_caches_base_addr=gpu_base_addrs,
-                        req_ids=batch_req_ids,
-                        remote_block_ids=batch_remote_block_ids,
-                        local_block_ids=batch_local_block_ids,
+                        req_ids=push_req_ids,
+                        remote_block_ids=push_remote_block_ids,
+                        local_block_ids=push_local_block_ids,
                         gpu_block_len=(
                             self.block_len_per_layer[0]
                             if self.block_len_per_layer
@@ -2187,16 +2205,19 @@ class MooncakeConnectorWorker:
                         resp = push_resp_decoder.decode(resp_bytes)
                         if resp[0] == DO_PUSH_ACK:
                             logger.debug("NPU PUSH KV succeeded for reqs %s", resp[1])
+                            ok_req_ids.extend(push_req_ids)
                         else:
                             # DO_PUSH_ERR
                             logger.error(
                                 "NPU PUSH KV failed for endpoint %s:%d error: %s",
                                 remote_host, remote_port, resp[1],
                             )
-                            err_req_ids.extend(ok_req_ids)
-                            ok_req_ids = []
+                            err_req_ids.extend(push_req_ids)
 
-                # Step 3: send DONE_RECVING_MSG for each request.
+                # Step 3: send DONE_RECVING_MSG for each request so the NPU
+                # frees the request's KV blocks. This includes requests that
+                # skipped the push entirely and requests whose push failed
+                # (their remote blocks must still be released).
                 for req_id in ok_req_ids + err_req_ids:
                     pull_meta_item = pull_metas[req_id]
                     remote_req_id = pull_meta_item.remote_request_id or req_id
